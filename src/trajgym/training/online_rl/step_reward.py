@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 _VALID_REWARD_KEYS = frozenset(
     {
         "flag_weight",
+        "checkpoint_weight",
         "efficiency_weight",
         "progression_weight",
         "format_weight",
@@ -44,6 +45,7 @@ _VALID_REWARD_KEYS = frozenset(
         "exploration_gamma",
         "seed",
         "use_gdpo",
+        "require_verified_flag",
     }
 )
 
@@ -74,7 +76,7 @@ def create_reward_fn(config: dict[str, Any]):
     # interaction_quality_weight was removed from Reward but kept in
     # _VALID_REWARD_KEYS so existing configs don't crash. Warn and skip.
     _REMOVED_KEYS = frozenset({"interaction_quality_weight"})
-    _BOOL_REWARD_KEYS = frozenset({"use_gdpo"})
+    _BOOL_REWARD_KEYS = frozenset({"use_gdpo", "require_verified_flag"})
 
     kwargs = {}
     for key in _VALID_REWARD_KEYS:

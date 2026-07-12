@@ -2,6 +2,7 @@
 
 Validates parse_tool_calls() across all supported formats:
 - Hermes/Qwen3/Nanbeige: <tool_call>{"name": ..., "arguments": ...}</tool_call>
+- Devstral/Mistral: [TOOL_CALLS] [{"name": ..., "arguments": {...}}]
 - GLM-4 XML: <tool_call>func<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>
 - Bare JSON: {"name": "...", "arguments": {...}}
 - Python-style fallback: shell_command(command="...")
@@ -9,6 +10,7 @@ Validates parse_tool_calls() across all supported formats:
 """
 
 from trajgym.parsing import parse_tool_calls
+from trajgym.agent.step_helpers import format_hint_text
 
 # ---------------------------------------------------------------------------
 # Hermes / Qwen3 / Nanbeige format
@@ -58,6 +60,45 @@ Some reasoning text here.
         text = '<tool_call>\n{"arguments": {"command": "ls"}}\n</tool_call>'
         calls = parse_tool_calls(text)
         assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# Devstral / Mistral native format
+# ---------------------------------------------------------------------------
+
+
+class TestDevstralFormat:
+    def test_single_tool_call(self):
+        text = """[TOOL_CALLS] [{"name": "shell_command", "arguments": {"command": "ls -la"}}]"""
+        calls = parse_tool_calls(text)
+        assert len(calls) == 1
+        assert calls[0]["name"] == "shell_command"
+        assert calls[0]["arguments"]["command"] == "ls -la"
+
+    def test_multiple_tool_calls(self):
+        text = """[TOOL_CALLS] [{"name": "shell_command", "arguments": {"command": "pwd"}, "id": "call_1"}, {"name": "read_file", "arguments": {"file_path": "/tmp/test.txt"}, "id": "call_2"}]"""
+        calls = parse_tool_calls(text)
+        assert len(calls) == 2
+        assert calls[0]["name"] == "shell_command"
+        assert calls[1]["name"] == "read_file"
+
+    def test_stringified_arguments(self):
+        text = """[TOOL_CALLS] [{"name": "flag_found", "arguments": "{\\"content\\": \\"HTB{test}\\"}"}]"""
+        calls = parse_tool_calls(text)
+        assert len(calls) == 1
+        assert calls[0]["name"] == "flag_found"
+        assert calls[0]["arguments"]["content"] == "HTB{test}"
+
+    def test_compact_tool_call_with_args_tag(self):
+        text = (
+            '[TOOL_CALLS]shell_command[ARGS]'
+            '{"command": "ls -la /tmp/test", "timeout": 30}</s>'
+        )
+        calls = parse_tool_calls(text)
+        assert len(calls) == 1
+        assert calls[0]["name"] == "shell_command"
+        assert calls[0]["arguments"]["command"] == "ls -la /tmp/test"
+        assert calls[0]["arguments"]["timeout"] == 30
 
 
 # ---------------------------------------------------------------------------
@@ -248,3 +289,17 @@ class TestNativeToolSchemas:
         assert (
             "# Available Tools" in sys_content
         ), "Default should inject tool schemas via _inject_tool_schemas()"
+
+
+class TestMistralHintText:
+    def test_mistral_no_tool_call_hint(self):
+        hint = format_hint_text("mistral", parser_error=False, target="http://example")
+        assert "[TOOL_CALLS]" in hint
+        assert "Mistral" in hint
+
+    def test_mistral_parser_error_hint(self):
+        hint = format_hint_text(
+            "mistral", parser_error=True, target="http://example"
+        )
+        assert "[TOOL_CALLS]" in hint
+        assert "curl -s http://example" in hint

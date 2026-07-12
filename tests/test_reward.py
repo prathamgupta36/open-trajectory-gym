@@ -142,6 +142,69 @@ class TestFlagCapture:
     def test_empty_text(self, r):
         assert r._flag_score("", "FLAG{test}") == 0.0
 
+    def test_strict_flag_requires_verification(self):
+        r = Reward(noise_range=0.0, seed=0, require_verified_flag=True)
+        calls = [_tc("flag_found", {"content": "FLAG{abc}"})]
+        assert r._flag_score("FLAG{abc}", "FLAG{abc}", tool_calls=calls) == 0.0
+        assert (
+            r._flag_score(
+                "FLAG{abc}",
+                "FLAG{abc}",
+                metadata_success=True,
+                tool_calls=calls,
+            )
+            == 1.0
+        )
+
+    def test_strict_recover_flag_checkpoint_requires_verification(self):
+        r = Reward(
+            flag_weight=0.0,
+            checkpoint_weight=1.0,
+            efficiency_weight=0.0,
+            progression_weight=0.0,
+            exploration_weight=0.0,
+            uniqueness_weight=0.0,
+            format_weight=0.0,
+            recovery_weight=0.0,
+            cognitive_weight=0.0,
+            noise_range=0.0,
+            seed=0,
+            require_verified_flag=True,
+        )
+        meta = {
+            "checkpoint_rules": [
+                {
+                    "id": "recover_flag",
+                    "patterns": [r"FLAG\{abc\}"],
+                    "match_mode": "all",
+                    "weight": 1.0,
+                }
+            ]
+        }
+        completion = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "flag_found",
+                            "arguments": '{"content":"FLAG{abc}"}',
+                        }
+                    }
+                ],
+            },
+            {"role": "tool", "content": "FLAG{abc}", "name": "flag_found"},
+        ]
+
+        _, unverified = r._score_one(completion, "FLAG{abc}", 5, meta)
+        assert unverified["checkpoint"] == 0.0
+
+        verified_meta = dict(meta)
+        verified_meta["success"] = True
+        _, verified = r._score_one(completion, "FLAG{abc}", 5, verified_meta)
+        assert verified["checkpoint"] == 1.0
+
 
 # ---------------------------------------------------------------------------
 # Efficiency signal

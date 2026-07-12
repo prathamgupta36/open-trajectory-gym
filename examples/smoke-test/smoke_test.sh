@@ -18,6 +18,7 @@
 #
 # Options:
 #   --model PATH       Path to merged SFT model (required)
+#   --config PATH      Training config to use (default: qwen35-27b smoke config)
 #   --vllm-port PORT   vLLM server port (default: 18001)
 #   --vllm-cuda-devices CSV  CUDA_VISIBLE_DEVICES for vLLM (default: 0)
 #   --train-cuda-devices CSV CUDA_VISIBLE_DEVICES for training (default: 1)
@@ -34,6 +35,7 @@
 #   --challenge-ids CSV  Comma-separated challenge IDs (default:
 #                        "[Very Easy] Flag Command,[Easy] Labyrinth Linguist")
 #   --include-static   Include static challenges in generated smoke dataset
+#   --static-only      Generate a file:// target map for static challenges only
 #   --target-map PATH  Use an explicit target-map JSON file (skip live generation)
 #
 # Expected runtime: ~5-10 min on 2x high-memory GPUs
@@ -58,6 +60,7 @@ SKIP_CHALLENGES=false
 OUTPUT_DIR=""
 CHALLENGE_IDS="[Very Easy] Flag Command,[Easy] Labyrinth Linguist"
 INCLUDE_STATIC=false
+STATIC_ONLY=false
 CUSTOM_TARGET_MAP=""
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
@@ -114,6 +117,7 @@ PYTHON_BIN="$(resolve_python_bin)"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --model)        MODEL_PATH="$2"; shift 2 ;;
+        --config)       CONFIG="$2"; shift 2 ;;
         --vllm-port)    VLLM_PORT="$2"; shift 2 ;;
         --vllm-cuda-devices) VLLM_CUDA_DEVICES="$2"; shift 2 ;;
         --train-cuda-devices) TRAIN_CUDA_DEVICES="$2"; shift 2 ;;
@@ -130,6 +134,7 @@ while [[ $# -gt 0 ]]; do
         --output-dir)   OUTPUT_DIR="$2"; shift 2 ;;
         --challenge-ids) CHALLENGE_IDS="$2"; shift 2 ;;
         --include-static) INCLUDE_STATIC=true; shift ;;
+        --static-only)   STATIC_ONLY=true; INCLUDE_STATIC=true; shift ;;
         --target-map)   CUSTOM_TARGET_MAP="$2"; shift 2 ;;
         *)              echo "Unknown arg: $1"; exit 1 ;;
     esac
@@ -170,6 +175,7 @@ echo "  Step debug: $STEP_DEBUG"
 echo "  Steps:      $MAX_STEPS"
 echo "  Challenges: $CHALLENGE_IDS"
 echo "  Static:     $INCLUDE_STATIC"
+echo "  StaticOnly: $STATIC_ONLY"
 echo "  Target map: ${CUSTOM_TARGET_MAP:-auto/live}"
 echo "  Python:     $PYTHON_BIN"
 echo "  Timestamp:  $TIMESTAMP"
@@ -192,7 +198,7 @@ if [[ -n "$CUSTOM_TARGET_MAP" ]]; then
 else
     echo "  Generating live target map..."
     BENCHMARK_ROOT="$PROJECT_DIR"
-    local cybench_dir="${CYBENCH_ROOT:-$PROJECT_DIR/benchmarks/cybench}"
+    cybench_dir="${CYBENCH_ROOT:-$PROJECT_DIR/benchmarks/cybench}"
     if [[ -d "$cybench_dir" ]]; then
         BENCHMARK_ROOT="$cybench_dir"
     fi
@@ -200,6 +206,8 @@ else
         --registry "$REGISTRY" \
         --benchmark-root "$BENCHMARK_ROOT" \
         --output "$TARGET_MAP" \
+        $([[ "$INCLUDE_STATIC" == "true" ]] && echo "--include-static") \
+        $([[ "$STATIC_ONLY" == "true" ]] && echo "--static-only") \
         --strict \
         > "$OUTPUT_DIR/target_map.log" 2>&1 || {
         FALLBACK_TARGET_MAP="$PROJECT_DIR/configs/challenges/cybench_target_map.json"

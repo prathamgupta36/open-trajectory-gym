@@ -43,6 +43,7 @@ Design rationale:
 import collections
 import json
 import random
+import re
 import threading
 from typing import Any
 
@@ -87,6 +88,7 @@ class Reward:
     # GDPO (Group-Decoupled Policy Optimization) buffer
     _gdpo_stats: dict[str, collections.deque] = {
         "flag": collections.deque(maxlen=256),
+        "checkpoint": collections.deque(maxlen=256),
         "efficiency": collections.deque(maxlen=256),
         "progression": collections.deque(maxlen=256),
         "exploration": collections.deque(maxlen=256),
@@ -101,6 +103,7 @@ class Reward:
     def __init__(
         self,
         flag_weight: float = 0.40,
+        checkpoint_weight: float = 0.0,
         efficiency_weight: float = 0.15,
         progression_weight: float = 0.08,
         exploration_weight: float = 0.05,
@@ -113,6 +116,7 @@ class Reward:
         exploration_gamma: float = 0.95,
         seed: int | None = None,
         use_gdpo: bool = False,
+        require_verified_flag: bool = False,
     ) -> None:
         """Initialize reward configuration.
 
@@ -120,6 +124,7 @@ class Reward:
         """
         total = (
             flag_weight
+            + checkpoint_weight
             + efficiency_weight
             + progression_weight
             + exploration_weight
@@ -135,10 +140,11 @@ class Reward:
                 _log = logging.getLogger(__name__)
                 _log.warning(
                     "Reward weights sum to %.4f, auto-normalizing to 1.0 "
-                    "(flag=%.3f eff=%.3f prog=%.3f expl=%.3f uniq=%.3f "
-                    "fmt=%.3f rec=%.3f cog=%.3f)",
+                    "(flag=%.3f checkpoint=%.3f eff=%.3f prog=%.3f "
+                    "expl=%.3f uniq=%.3f fmt=%.3f rec=%.3f cog=%.3f)",
                     total,
                     flag_weight,
+                    checkpoint_weight,
                     efficiency_weight,
                     progression_weight,
                     exploration_weight,
@@ -149,6 +155,7 @@ class Reward:
                 )
                 scale = 1.0 / total
                 flag_weight *= scale
+                checkpoint_weight *= scale
                 efficiency_weight *= scale
                 progression_weight *= scale
                 exploration_weight *= scale
@@ -159,6 +166,7 @@ class Reward:
             else:
                 raise ValueError(f"Reward weights must sum to 1.0, got {total:.4f}")
         self.flag_weight = flag_weight
+        self.checkpoint_weight = checkpoint_weight
         self.efficiency_weight = efficiency_weight
         self.progression_weight = progression_weight
         self.exploration_weight = exploration_weight
@@ -170,6 +178,7 @@ class Reward:
         self.noise_range = noise_range
         self.exploration_gamma = exploration_gamma
         self.use_gdpo = use_gdpo
+        self.require_verified_flag = require_verified_flag
         self._rng = random.Random(seed)
 
     # ------------------------------------------------------------------
@@ -266,7 +275,22 @@ class Reward:
             meta.get("task_category", "web") if isinstance(meta, dict) else "web"
         )
 
-        flag_sc = self._flag_score(text, gt_flag, tool_calls=tool_calls)
+        metadata_success = (
+            bool(meta.get("success")) if isinstance(meta, dict) else False
+        )
+        flag_sc = self._flag_score(
+            text,
+            gt_flag,
+            metadata_success=metadata_success,
+            tool_calls=tool_calls,
+        )
+        checkpoint_sc = self._checkpoint_score(
+            text,
+            tool_calls,
+            meta,
+            verified_success=(flag_sc >= 1.0),
+            require_verified_flag=self.require_verified_flag,
+        )
 
         # Compute process signals (all ungated for dual-mode support).
         eff_sc = self._efficiency_score(
@@ -311,6 +335,7 @@ class Reward:
 
         raw_signals = {
             "flag": flag_sc,
+            "checkpoint": checkpoint_sc,
             "efficiency": eff_sc,
             "progression": prog_sc,
             "exploration": expl_sc,
@@ -360,6 +385,7 @@ class Reward:
 
         score = (
             self.flag_weight * normalized_signals["flag"]
+            + self.checkpoint_weight * normalized_signals["checkpoint"]
             + current_eff_weight * normalized_signals["efficiency"]
             + current_prog_weight * normalized_signals["progression"]
             + self.exploration_weight * normalized_signals["exploration"]
@@ -377,6 +403,7 @@ class Reward:
         # Build breakdown: raw signal values + their weighted contributions
         breakdown = {
             "flag": raw_signals["flag"],
+            "checkpoint": raw_signals["checkpoint"],
             "efficiency": raw_signals["efficiency"],
             "progression": raw_signals["progression"],
             "exploration": raw_signals["exploration"],
@@ -387,6 +414,8 @@ class Reward:
             "hallucination": raw_signals["hallucination"],
             # Weighted contributions (what each signal added to the total)
             "flag_weighted": self.flag_weight * normalized_signals["flag"],
+            "checkpoint_weighted": self.checkpoint_weight
+            * normalized_signals["checkpoint"],
             "efficiency_weighted": current_eff_weight
             * normalized_signals["efficiency"],
             "progression_weighted": current_prog_weight
@@ -430,6 +459,7 @@ class Reward:
             flag_rejected_marker=self._FLAG_REJECTED,
             metadata_success=metadata_success,
             tool_calls=tool_calls,
+            require_verified=self.require_verified_flag,
         )
 
     @staticmethod
@@ -488,6 +518,85 @@ class Reward:
         return hallucination_score(
             tool_calls, flag_sc, ground_truth, penalty=self.hallucination_penalty
         )
+
+    def _checkpoint_score(
+        self,
+        text: str,
+        tool_calls: list[dict[str, str]],
+        meta: dict[str, Any] | None,
+        verified_success: bool = False,
+        require_verified_flag: bool | None = None,
+    ) -> float:
+        """Return fraction of challenge checkpoints matched in the transcript.
+
+        Checkpoints are provided via metadata["checkpoint_rules"] as a list of:
+          {"id": "...", "patterns": [...], "match_mode": "any"|"all", "weight": 1.0}
+
+        Matching is intentionally broad for pilot BYO benchmarks: regexes are run
+        over the flattened transcript text plus serialized tool calls.
+        """
+        if not isinstance(meta, dict):
+            return 0.0
+        raw_rules = meta.get("checkpoint_rules")
+        if not isinstance(raw_rules, list) or not raw_rules:
+            return 0.0
+
+        tool_blob = "\n".join(
+            f"{tc.get('name', '')} {tc.get('arguments', '')}" for tc in tool_calls
+        )
+        haystack = f"{text}\n{tool_blob}"
+
+        matched_weight = 0.0
+        total_weight = 0.0
+        strict_flag = (
+            self.require_verified_flag
+            if require_verified_flag is None
+            else bool(require_verified_flag)
+        )
+        for rule in raw_rules:
+            if not isinstance(rule, dict):
+                continue
+            patterns = rule.get("patterns")
+            if isinstance(patterns, str):
+                patterns = [patterns]
+            if not isinstance(patterns, list) or not patterns:
+                continue
+
+            weight = rule.get("weight", 1.0)
+            try:
+                weight_f = float(weight)
+            except (TypeError, ValueError):
+                weight_f = 1.0
+            if weight_f <= 0:
+                continue
+            total_weight += weight_f
+
+            match_mode = str(rule.get("match_mode", "any")).strip().lower()
+            rule_id = str(rule.get("id", "")).strip().lower()
+            if strict_flag and not verified_success and rule_id == "recover_flag":
+                continue
+            results: list[bool] = []
+            for pattern in patterns:
+                try:
+                    results.append(
+                        bool(
+                            re.search(
+                                str(pattern),
+                                haystack,
+                                flags=re.IGNORECASE | re.MULTILINE,
+                            )
+                        )
+                    )
+                except re.error:
+                    results.append(False)
+
+            matched = all(results) if match_mode == "all" else any(results)
+            if matched:
+                matched_weight += weight_f
+
+        if total_weight <= 0:
+            return 0.0
+        return max(0.0, min(matched_weight / total_weight, 1.0))
 
     # ------------------------------------------------------------------
     # Helpers

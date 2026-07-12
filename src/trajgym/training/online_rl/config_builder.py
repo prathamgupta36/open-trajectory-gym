@@ -435,6 +435,9 @@ def _resolve_vllm_params(
     vllm_mm_encoder_attn_backend = online_rl_cfg.get("vllm_mm_encoder_attn_backend")
     if vllm_mm_encoder_attn_backend is not None:
         vllm_mm_encoder_attn_backend = str(vllm_mm_encoder_attn_backend).strip() or None
+    vllm_disable_custom_all_reduce = bool(
+        online_rl_cfg.get("vllm_disable_custom_all_reduce", False)
+    )
 
     return {
         "model_max_seq_length": model_max_seq_length,
@@ -446,6 +449,7 @@ def _resolve_vllm_params(
         ),
         "vllm_attention_backend": vllm_attention_backend,
         "vllm_mm_encoder_attn_backend": vllm_mm_encoder_attn_backend,
+        "vllm_disable_custom_all_reduce": vllm_disable_custom_all_reduce,
         "num_generations": num_generations,
         "max_num_seqs": max_num_seqs,
         "max_num_batched_tokens": max_num_batched_tokens,
@@ -1256,6 +1260,11 @@ def _build_skyrl_config(
                 **(
                     {"mm_encoder_attn_backend": vllm["vllm_mm_encoder_attn_backend"]}
                     if vllm["vllm_mm_encoder_attn_backend"]
+                    else {}
+                ),
+                **(
+                    {"disable_custom_all_reduce": True}
+                    if vllm["vllm_disable_custom_all_reduce"]
                     else {}
                 ),
             },

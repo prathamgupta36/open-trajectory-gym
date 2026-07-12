@@ -225,6 +225,7 @@ class DefaultStepAgent:
 
         # Create executor
         from trajgym.envs.tool_executor import (
+            ApptainerExecutor,
             BaseExecutor,
             RemoteBatchExecutor,
             SubprocessExecutor,
@@ -245,11 +246,65 @@ class DefaultStepAgent:
                 ground_truth=ground_truth_flag,
                 max_steps=max_steps * 5,
             )
+        elif executor_type == "apptainer":
+            self._executor: BaseExecutor = ApptainerExecutor(
+                target=target,
+                ground_truth=ground_truth_flag,
+                max_steps=max_steps * 5,
+                command_timeout=int(
+                    kwargs.get(
+                        "command_timeout",
+                        self._executor_kwargs.get("command_timeout", 30),
+                    )
+                ),
+                stdout_limit=int(
+                    kwargs.get(
+                        "stdout_limit",
+                        self._executor_kwargs.get("stdout_limit", 4096),
+                    )
+                ),
+                stderr_limit=int(
+                    kwargs.get(
+                        "stderr_limit",
+                        self._executor_kwargs.get("stderr_limit", 1024),
+                    )
+                ),
+                default_workdir=self._challenge_workdir,
+                apptainer_image=kwargs.get(
+                    "apptainer_image", self._executor_kwargs.get("apptainer_image")
+                ),
+                apptainer_binary=kwargs.get(
+                    "apptainer_binary",
+                    self._executor_kwargs.get("apptainer_binary", "apptainer"),
+                ),
+                apptainer_bind_paths=kwargs.get(
+                    "apptainer_bind_paths",
+                    self._executor_kwargs.get("apptainer_bind_paths"),
+                ),
+            )
         else:
             self._executor: BaseExecutor = SubprocessExecutor(
                 target=target,
                 ground_truth=ground_truth_flag,
                 max_steps=max_steps * 5,
+                command_timeout=int(
+                    kwargs.get(
+                        "command_timeout",
+                        self._executor_kwargs.get("command_timeout", 30),
+                    )
+                ),
+                stdout_limit=int(
+                    kwargs.get(
+                        "stdout_limit",
+                        self._executor_kwargs.get("stdout_limit", 4096),
+                    )
+                ),
+                stderr_limit=int(
+                    kwargs.get(
+                        "stderr_limit",
+                        self._executor_kwargs.get("stderr_limit", 1024),
+                    )
+                ),
                 default_workdir=self._challenge_workdir,
             )
 

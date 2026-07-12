@@ -101,22 +101,26 @@ def _format_dataset(
     max_seq_length: int,
     think_kwargs: dict[str, Any] | None = None,
 ) -> Dataset:
-    """Format samples using the tokenizer's native chat template.
+    """Tokenize conversational samples with explicit assistant-only masks.
 
-    Uses ``tokenizer.apply_chat_template()`` to produce the model's native
-    format (ChatML for Qwen3, Mistral format for Devstral, etc.).  This
-    ensures tool calls, thinking blocks, and special tokens are rendered
-    correctly without manual template logic.
+    The Qwen3.5 chat template used here does not contain HuggingFace's
+    ``{% generation %}`` marker, so TRL cannot derive assistant masks from the
+    template.  Build ChatML token IDs and ``assistant_masks`` ourselves, then
+    pass a processed dataset to TRL.  Its language-modeling collator honors
+    ``assistant_masks`` even when ``assistant_only_loss`` is false.
 
     Args:
         think_kwargs: Dict of template kwargs for thinking preservation
             (from ``_detect_thinking_support``). Empty dict or None to disable.
 
-    Returns a HuggingFace Dataset with a ``text`` column.
+    Returns a HuggingFace Dataset with ``input_ids`` and ``assistant_masks``.
     """
     from datasets import Dataset
 
-    texts = []
+    if tokenizer.convert_tokens_to_ids("<|im_start|>") is None or tokenizer.convert_tokens_to_ids("<|im_end|>") is None:
+        raise RuntimeError("manual assistant masks currently require a ChatML tokenizer with <|im_start|>/<|im_end|>")
+
+    rows: list[dict[str, Any]] = []
     skipped = 0
     for sample in samples:
         messages = sample["messages"]
@@ -126,26 +130,60 @@ def _format_dataset(
         messages = _normalize_messages(messages)
 
         try:
-            # apply_chat_template with tokenize=False → raw text string
-            # including all special tokens. SFTTrainer will tokenize.
-            chat_kwargs = {"tokenize": False, "add_generation_prompt": False}
-            if think_kwargs:
-                chat_kwargs.update(think_kwargs)
-
-            text = tokenizer.apply_chat_template(messages, **chat_kwargs)
-            texts.append(text)
+            input_ids, assistant_masks = _encode_chatml_with_assistant_mask(messages, tokenizer)
+            if 1 not in assistant_masks:
+                raise ValueError("sample has no assistant tokens")
+            rows.append({"input_ids": input_ids, "assistant_masks": assistant_masks})
         except Exception as e:
             skipped += 1
             if skipped <= 5:
-                logger.warning("Skipping sample (template error): %s", e)
+                logger.warning("Skipping sample (masking error): %s", e)
 
     if skipped:
         logger.warning(
             "Skipped %d/%d samples due to template errors", skipped, len(samples)
         )
 
-    logger.info("Formatted %d samples (skipped %d)", len(texts), skipped)
-    return Dataset.from_dict({"text": texts})
+    logger.info("Formatted %d samples (skipped %d)", len(rows), skipped)
+    if rows:
+        lengths = [len(row["input_ids"]) for row in rows]
+        assistant_tokens = [sum(row["assistant_masks"]) for row in rows]
+        logger.info(
+            "Token stats: total min/avg/max=%d/%.1f/%d; assistant min/avg/max=%d/%.1f/%d; over max_length=%d",
+            min(lengths),
+            sum(lengths) / len(lengths),
+            max(lengths),
+            min(assistant_tokens),
+            sum(assistant_tokens) / len(assistant_tokens),
+            max(assistant_tokens),
+            sum(1 for n in lengths if n > max_seq_length),
+        )
+    return Dataset.from_list(rows)
+
+
+def _encode_chatml_with_assistant_mask(
+    messages: list[dict[str, Any]],
+    tokenizer,
+) -> tuple[list[int], list[int]]:
+    """Encode ChatML messages and mark assistant content/end tokens as trainable."""
+    input_ids: list[int] = []
+    assistant_masks: list[int] = []
+
+    def add_text(text: str, mask_value: int) -> None:
+        ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+        input_ids.extend(ids)
+        assistant_masks.extend([mask_value] * len(ids))
+
+    for message in messages:
+        role = str(message.get("role") or "user")
+        content = str(message.get("content") or "")
+        add_text(f"<|im_start|>{role}\n", 0)
+        add_text(content, 1 if role == "assistant" else 0)
+        # Include the assistant end marker in the loss so generation learns to
+        # stop after one tool action.  Non-assistant message endings are masked.
+        add_text("<|im_end|>\n", 1 if role == "assistant" else 0)
+
+    return input_ids, assistant_masks
 
 
 def _normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -378,6 +416,23 @@ def train_sft(
         logger.info("Validation dataset: %d samples", len(eval_dataset))
 
     # 6. Configure SFTTrainer
+    cuda_available = False
+    bf16_supported = False
+    fp16_fallback = False
+    try:
+        cuda_available = torch.cuda.is_available()
+        bf16_supported = cuda_available and torch.cuda.is_bf16_supported()
+        fp16_fallback = cuda_available and not bf16_supported
+    except Exception as exc:
+        logger.warning("Failed to probe CUDA precision support (%s)", exc)
+
+    logger.info(
+        "Precision config: cuda_available=%s bf16_supported=%s fp16_fallback=%s",
+        cuda_available,
+        bf16_supported,
+        fp16_fallback,
+    )
+
     # Detect wandb availability
     from trajgym.training import check_wandb_available
 
@@ -393,7 +448,8 @@ def train_sft(
         lr_scheduler_type=cfg["lr_scheduler_type"],
         warmup_steps=cfg["warmup_steps"],
         weight_decay=cfg["weight_decay"],
-        bf16=True,
+        bf16=bf16_supported,
+        fp16=fp16_fallback,
         tf32=cfg.get("tf32", False),
         optim="adamw_8bit",
         # Context — TRL 0.28+ uses max_length (not max_seq_length)
@@ -426,9 +482,11 @@ def train_sft(
         # Liger 0.7.0 doesn't support qwen3_5_text. Use chunked CE patch
         # on transformers/loss/loss_utils.py instead for large-vocab models.
         use_liger_kernel=cfg.get("use_liger_kernel", False),
-        # TRL 0.29 native: mask loss to assistant-only turns.
-        # Replaces removed DataCollatorForCompletionOnlyLM.
-        completion_only_loss=True,
+        # The dataset is pre-tokenized with explicit assistant_masks.  Leave
+        # TRL assistant_only_loss off because Qwen's template lacks generation
+        # markers; the collator still applies assistant_masks to labels.
+        completion_only_loss=False,
+        assistant_only_loss=False,
     )
 
     if resume_from:

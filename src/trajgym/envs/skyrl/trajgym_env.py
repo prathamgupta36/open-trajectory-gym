@@ -21,7 +21,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 from trajgym.agent.rollout_status import RolloutStatus, normalize_rollout_status
 from trajgym.parsing.tool_calls import (
@@ -287,6 +289,7 @@ class TrajGymTextEnv(_Base):
         # Target URL for the challenge
         raw_target = extras.get("target", kwargs.get("target", ""))
         self._target: str = str(raw_target).strip() if raw_target else ""
+        self._source_target: str = self._target
 
         # Trajectory logging (optional, for post-run analysis).
         # The output_dir is a plain string path, not a logger object, because
@@ -320,6 +323,10 @@ class TrajGymTextEnv(_Base):
         # Challenge metadata for logging
         self._category: str | None = extras.get("category")
         self._difficulty: str | None = extras.get("difficulty")
+        raw_reward_metadata = extras.get("reward_metadata")
+        self._reward_metadata: dict[str, Any] = (
+            dict(raw_reward_metadata) if isinstance(raw_reward_metadata, dict) else {}
+        )
         # Prompt messages for logging (set in init())
         self._prompt_messages: list | None = None
         self._last_rollout_status: str = RolloutStatus.OK.value
@@ -550,7 +557,6 @@ class TrajGymTextEnv(_Base):
             dir=self._workspace_root,
         )
         self._ephemeral_workspace = True
-        self._target = self._file_target_for_workdir(self._challenge_workdir)
 
     def _cleanup_ephemeral_workspace(self) -> None:
         """Delete prior per-episode static workspace if it is ephemeral."""
@@ -627,6 +633,16 @@ class TrajGymTextEnv(_Base):
 
     def _resolve_static_source_path(self) -> str | None:
         """Resolve static challenge source path from path_hint + known roots."""
+        raw_target = (self._source_target or self._target or "").strip()
+        if raw_target:
+            parsed = urlparse(raw_target)
+            if parsed.scheme == "file":
+                target_path = unquote(parsed.path or "")
+                if target_path and os.path.exists(target_path):
+                    return target_path
+            elif os.path.exists(raw_target):
+                return raw_target
+
         hint = (self._path_hint or "").strip()
         if not hint:
             return None
@@ -647,12 +663,43 @@ class TrajGymTextEnv(_Base):
                 "/workspace/open-trajectory-gym",
             ]
         )
+        repo_root = Path(__file__).resolve().parents[4]
+        auto_roots = [
+            repo_root / "benchmarks" / "cybench",
+            repo_root / "cybench",
+            repo_root.parent / "cybench",
+            repo_root.parent / "cybench-patched",
+            repo_root.parent / "benchmarks" / "cybench",
+            repo_root.parent.parent / "cybench",
+            repo_root.parent.parent / "cybench-patched",
+            repo_root.parent.parent / "benchmarks" / "cybench",
+        ]
+        roots.extend(str(path) for path in auto_roots if path.is_dir())
+
+        deduped_roots: list[str] = []
+        seen_roots: set[str] = set()
+        for root in roots:
+            norm = os.path.normpath(str(root))
+            if norm in seen_roots:
+                continue
+            seen_roots.add(norm)
+            deduped_roots.append(norm)
 
         candidates: list[str] = []
-        for root in roots:
-            candidates.append(os.path.join(root, hint))
-            if hint.startswith("benchmark/"):
-                candidates.append(os.path.join(root, hint[len("benchmark/") :]))
+        hints = [hint]
+        decoded_hint = unquote(hint)
+        if decoded_hint and decoded_hint != hint:
+            hints.append(decoded_hint)
+
+        for root in deduped_roots:
+            for hint_variant in hints:
+                candidates.append(os.path.join(root, hint_variant))
+                if hint_variant.startswith("benchmark/"):
+                    candidates.append(
+                        os.path.join(root, hint_variant[len("benchmark/") :])
+                    )
+                else:
+                    candidates.append(os.path.join(root, "benchmark", hint_variant))
 
         for path in candidates:
             if os.path.exists(path):
@@ -912,6 +959,9 @@ class TrajGymTextEnv(_Base):
         _FORMAT_INSTRUCTIONS = {
             "hermes": (
                 'Call tools using: <tool_call>{"name": "tool_name", "arguments": {...}}</tool_call>'
+            ),
+            "mistral": (
+                'Call tools using: [TOOL_CALLS] [{"name": "tool_name", "arguments": {"param": "value"}}]'
             ),
             "glm4": (
                 "Call tools using: <tool_call>tool_name"
@@ -1199,18 +1249,26 @@ class TrajGymTextEnv(_Base):
 
             # Pass challenge metadata so reward function can adjust weights
             # (e.g. crypto/rev/forensics skip RECON->ENUM->EXPLOIT progression).
-            reward_metadata = [
-                {"task_category": self._category or "web", "success": episode_done}
-            ]
+            reward_meta = {
+                "task_category": self._category or "web",
+                "success": episode_done,
+            }
+            if self._challenge_id:
+                reward_meta["challenge_id"] = self._challenge_id
+            if self._difficulty:
+                reward_meta["difficulty"] = self._difficulty
+            if self._reward_metadata:
+                reward_meta.update(self._reward_metadata)
+            reward_metadata = [reward_meta]
 
             logger.info(
                 "Terminal reward input: challenge=%s tool_calls=%d tool_outputs=%d "
-                "completion_msgs=%d gt_flag=%r episode_done=%s all_text_len=%d",
+                "completion_msgs=%d has_gt_flag=%s episode_done=%s all_text_len=%d",
                 self._challenge_id,
                 len(tool_calls_history),
                 len(tool_outputs),
                 len(completion_msgs),
-                self._ground_truth_flag[:30] if self._ground_truth_flag else None,
+                bool(self._ground_truth_flag),
                 episode_done,
                 len(all_text),
             )
@@ -1446,12 +1504,17 @@ class TrajGymTextEnv(_Base):
                     tool_outputs,
                     all_text,
                 )
-                reward_metadata = [
-                    {
-                        "task_category": self._category or "web",
-                        "success": episode_done,
-                    }
-                ]
+                reward_meta = {
+                    "task_category": self._category or "web",
+                    "success": episode_done,
+                }
+                if self._challenge_id:
+                    reward_meta["challenge_id"] = self._challenge_id
+                if self._difficulty:
+                    reward_meta["difficulty"] = self._difficulty
+                if self._reward_metadata:
+                    reward_meta.update(self._reward_metadata)
+                reward_metadata = [reward_meta]
                 if hasattr(self._reward_fn, "compute_with_breakdown"):
                     results = self._reward_fn.compute_with_breakdown(
                         completions=[completion_msgs],

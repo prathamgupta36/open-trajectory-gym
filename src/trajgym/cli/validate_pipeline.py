@@ -142,6 +142,56 @@ def _safe_load_yaml(path: Path, warnings: list[str], label: str) -> dict | None:
         return yaml.safe_load(f) or {}
 
 
+def _model_requires_qwen_fast_path(model_ref: str | None, warnings: list[str]) -> bool:
+    """Return True when the supplied model config looks like Qwen3.5.
+
+    Online RL only requires ``fla`` / ``causal_conv1d`` for Qwen3.5's
+    linear-attention runtime path. Other model families such as Mistral do not
+    need those extensions, so preflight should not fail on them.
+    """
+    text = str(model_ref or "").strip()
+    if not text:
+        _warn(
+            "No --model provided; skipping Qwen3.5-specific runtime dependency check.",
+            warnings,
+        )
+        return False
+
+    try:
+        from transformers import AutoConfig
+
+        from trajgym.training.online_rl._utils import _is_qwen3_5_config
+    except ImportError as exc:
+        _warn(
+            "Could not import model-config helpers for runtime dependency check: "
+            f"{exc}",
+            warnings,
+        )
+        return False
+
+    load_kwargs = {"trust_remote_code": True}
+    if Path(text).exists():
+        load_kwargs["local_files_only"] = True
+
+    try:
+        hf_cfg = AutoConfig.from_pretrained(text, **load_kwargs)
+    except Exception as exc:
+        _warn(
+            f"Could not load model config from {text!r}; skipping Qwen3.5-specific "
+            f"runtime dependency check: {exc}",
+            warnings,
+        )
+        return False
+
+    model_type = str(getattr(hf_cfg, "model_type", "") or "unknown")
+    if _is_qwen3_5_config(hf_cfg):
+        _ok(f"Model config loaded ({model_type}); Qwen3.5 fast-path deps required")
+        return True
+
+    _ok(f"Model config loaded ({model_type}); Qwen3.5 fast-path deps not required")
+    return False
+
+
 def _first_existing_path(*candidates: Path) -> Path:
     for path in candidates:
         if path.exists():
@@ -210,6 +260,14 @@ def main() -> None:
         help=(
             "Path to online RL JSONL for preflight "
             "(default: data/online_rl.jsonl)"
+        ),
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help=(
+            "Optional model id/path used for model-specific online RL runtime "
+            "dependency checks."
         ),
     )
     parser.add_argument(
@@ -609,11 +667,12 @@ def main() -> None:
         try:
             import importlib.util
 
-            for dep in ("fla", "causal_conv1d"):
-                if importlib.util.find_spec(dep):
-                    _ok(f"Dependency '{dep}': importable")
-                else:
-                    _fail(f"Dependency '{dep}': missing", errors)
+            if _model_requires_qwen_fast_path(args.model, warnings):
+                for dep in ("fla", "causal_conv1d"):
+                    if importlib.util.find_spec(dep):
+                        _ok(f"Dependency '{dep}': importable")
+                    else:
+                        _fail(f"Dependency '{dep}': missing", errors)
         except Exception as exc:
             _warn(f"Dependency probe failed: {exc}", warnings)
 

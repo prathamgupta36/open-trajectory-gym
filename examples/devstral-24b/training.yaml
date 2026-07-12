@@ -83,6 +83,8 @@ online_rl:
   fail_on_missing_registry_flag: true
   require_all_registry_challenges: false
   use_new_inference: true
+  native_tool_schemas: true
+  tool_call_format: mistral
   enable_prefix_caching: true
   enable_chunked_prefill: true
   enforce_eager: true
@@ -97,6 +99,7 @@ online_rl:
   use_vllm: true
   vllm_mode: server
   vllm_server_url: null
+  allow_remote_lora: true
   gpu_memory_utilization: 0.80
   max_num_seqs: 8
   max_num_batched_tokens: 32768

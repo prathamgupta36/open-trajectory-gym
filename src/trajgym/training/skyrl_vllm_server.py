@@ -36,10 +36,15 @@ Usage:
 """
 
 import contextlib
+import importlib
+import importlib.util
 import logging
+import os
 import pickle
 import signal
 import socket
+import sys
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -51,11 +56,128 @@ logger = logging.getLogger("trajgym.skyrl_vllm_server")
 # ---------------------------------------------------------------------------
 
 
+def _apply_tokenizer_compat_shims() -> None:
+    """Patch tokenizer backends that newer vLLM versions assume are HF-fast-like.
+
+    ``transformers`` may return ``MistralCommonBackend`` for Devstral/Mistral
+    models. vLLM 0.16 expects tokenizer objects to expose ``is_fast``, but this
+    backend does not currently define it and server startup fails with:
+
+      AttributeError: CachedMistralCommonBackend has no attribute is_fast
+
+    Treat these backends as slow tokenizers by adding a class attribute.
+    """
+    try:
+        import transformers.tokenization_mistral_common as mistral_common
+    except ImportError:
+        return
+
+    def _get_added_vocab(self):
+        try:
+            decoder = getattr(self, "added_tokens_decoder", {}) or {}
+            if callable(decoder):
+                decoder = decoder()
+        except Exception:
+            return {}
+        if not hasattr(decoder, "items"):
+            return {}
+        vocab = {}
+        for token_id, token in decoder.items():
+            content = getattr(token, "content", None)
+            if content is None:
+                content = str(token)
+            vocab[str(content)] = token_id
+        return vocab
+
+    def _convert_tokens_to_string(self, tokens):
+        if isinstance(tokens, str):
+            tokens = [tokens]
+        token_list = list(tokens or [])
+        if not token_list:
+            return ""
+        try:
+            token_ids = self.convert_tokens_to_ids(token_list)
+            if isinstance(token_ids, int):
+                token_ids = [token_ids]
+            return self.decode(token_ids, skip_special_tokens=False)
+        except Exception:
+            return "".join(str(token) for token in token_list)
+
+    for class_name in ("MistralCommonBackend", "CachedMistralCommonBackend"):
+        cls = getattr(mistral_common, class_name, None)
+        if cls is None:
+            continue
+
+        if not hasattr(cls, "is_fast"):
+            setattr(cls, "is_fast", False)
+            logger.info("Applied tokenizer compat shim: %s.is_fast = False", class_name)
+
+        if not hasattr(cls, "get_added_vocab"):
+            setattr(cls, "get_added_vocab", _get_added_vocab)
+            logger.info(
+                "Applied tokenizer compat shim: %s.get_added_vocab()", class_name
+            )
+
+        setattr(cls, "convert_tokens_to_string", _convert_tokens_to_string)
+
+
+def _prefer_local_vllm_checkout() -> None:
+    """Prefer the sibling ``vllm-main`` checkout over broken namespace installs.
+
+    On this host, the venv contains a partial ``site-packages/vllm`` namespace
+    package with only ``entrypoints/``. That makes imports like
+    ``from vllm import SamplingParams`` fail even though the full patched checkout
+    exists at ``/scratch/.../src/vllm-main``. If we detect that situation, place
+    the local checkout first on ``sys.path`` and clear stale ``vllm`` modules.
+    """
+    repo_root = Path(__file__).resolve().parents[3]
+    local_vllm_root = repo_root.parent / "vllm-main"
+    local_vllm_init = local_vllm_root / "vllm" / "__init__.py"
+    if not local_vllm_init.exists():
+        return
+
+    spec = importlib.util.find_spec("vllm")
+    needs_override = False
+
+    if spec is None or spec.origin is None:
+        needs_override = True
+    else:
+        try:
+            spec_origin = Path(spec.origin).resolve()
+        except Exception:
+            needs_override = True
+        else:
+            needs_override = spec_origin != local_vllm_init.resolve()
+
+    if not needs_override:
+        return
+
+    local_vllm_root_str = str(local_vllm_root)
+    if local_vllm_root_str not in sys.path:
+        sys.path.insert(0, local_vllm_root_str)
+    current_pythonpath = os.environ.get("PYTHONPATH", "")
+    pythonpath_entries = [entry for entry in current_pythonpath.split(os.pathsep) if entry]
+    if local_vllm_root_str not in pythonpath_entries:
+        os.environ["PYTHONPATH"] = os.pathsep.join(
+            [local_vllm_root_str, *pythonpath_entries]
+        )
+
+    for module_name in list(sys.modules):
+        if module_name == "vllm" or module_name.startswith("vllm."):
+            sys.modules.pop(module_name, None)
+
+    importlib.invalidate_caches()
+    logger.info("Preferring local vLLM checkout at %s", local_vllm_root)
+
+
 def _import_vllm():
     """Import vLLM components with version-adaptive paths.
 
     Returns a namespace dict with the components we need.
     """
+    _apply_tokenizer_compat_shims()
+    _prefer_local_vllm_checkout()
+
     ns = {}
 
     # AsyncEngineArgs
@@ -778,6 +900,7 @@ class SkyRLVllmServer:
         """Add SkyRL control-plane endpoints to the FastAPI app."""
         host = self._host if self._host != "0.0.0.0" else "127.0.0.1"
         port = self._port
+        tokenizer = engine.get_tokenizer()
 
         # Compute world_size = TP * PP
         tp = getattr(self.server_args, "tensor_parallel_size", 1) or 1
@@ -799,6 +922,37 @@ class SkyRLVllmServer:
                 "server_idx": 0,
                 "world_size": world_size,
             }
+
+        @app.post("/tokenize")
+        async def _tokenize(request: Request):
+            data = await request.json()
+            prompt = data.get("prompt", "")
+            add_special_tokens = bool(data.get("add_special_tokens", False))
+            try:
+                token_ids = tokenizer.encode(
+                    prompt,
+                    add_special_tokens=add_special_tokens,
+                )
+            except TypeError:
+                token_ids = tokenizer(
+                    prompt,
+                    add_special_tokens=add_special_tokens,
+                )["input_ids"]
+            return {"tokens": [int(token_id) for token_id in token_ids]}
+
+        @app.post("/detokenize")
+        async def _detokenize(request: Request):
+            data = await request.json()
+            tokens = data.get("tokens", [])
+            token_ids = [int(token_id) for token_id in tokens]
+            try:
+                prompt = tokenizer.decode(
+                    token_ids,
+                    skip_special_tokens=False,
+                )
+            except TypeError:
+                prompt = tokenizer.decode(token_ids)
+            return {"prompt": prompt}
 
         # -- Weight sync endpoints --
 
@@ -906,8 +1060,7 @@ class SkyRLVllmServer:
 
         # -- LoRA weight sync endpoint --
 
-        @app.post("/load_lora")
-        async def _load_lora(request: Request):
+        async def _load_lora_impl(request: Request):
             """Load LoRA adapter from disk path (file-based weight sync).
 
             SkyRL's FSDP worker saves LoRA to a shared filesystem path,
@@ -917,6 +1070,7 @@ class SkyRLVllmServer:
             """
             data = await request.json()
             lora_path = data.get("lora_path", "")
+            lora_name = data.get("lora_name", "skyrl_lora")
             logger.info("load_lora: path=%s", lora_path)
 
             if not lora_path:
@@ -931,7 +1085,7 @@ class SkyRLVllmServer:
                     from vllm.lora.request import LoRARequest
 
                     lora_req = LoRARequest(
-                        lora_name="skyrl_lora",
+                        lora_name=lora_name,
                         lora_int_id=1,
                         lora_path=lora_path,
                     )
@@ -969,6 +1123,14 @@ class SkyRLVllmServer:
                     {"status": "error", "error": str(e)},
                     status_code=500,
                 )
+
+        @app.post("/load_lora")
+        async def _load_lora(request: Request):
+            return await _load_lora_impl(request)
+
+        @app.post("/v1/load_lora_adapter")
+        async def _load_lora_adapter(request: Request):
+            return await _load_lora_impl(request)
 
         # -- Data-plane generation endpoint --
         # SkyRL's RemoteInferenceClient sends token-level generation

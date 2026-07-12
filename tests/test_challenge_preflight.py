@@ -238,3 +238,31 @@ challenges:
 
     report = validate_runtime_preflight(registry, challenge_ids=["ch-tcp"])
     assert report.ok
+
+
+def test_runtime_preflight_accepts_percent_encoded_file_targets(
+    tmp_path: Path,
+) -> None:
+    challenge_dir = tmp_path / "[Very Easy] Space Dir"
+    challenge_dir.mkdir(parents=True)
+
+    registry_path = tmp_path / "registry_static.yaml"
+    registry_path.write_text(
+        f"""
+challenges:
+  - id: ch-static
+    category: crypto
+    difficulty: easy
+    infra_type: static
+    target_url: {challenge_dir.as_uri()}
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    registry = ChallengeRegistry(str(registry_path))
+
+    report = validate_runtime_preflight(registry, challenge_ids=["ch-static"])
+    assert report.ok
+    assert report.checks
+    assert report.checks[0].check_mode == "file"
+    assert report.checks[0].detail == "file_exists"

@@ -165,12 +165,21 @@ class SessionManager:
         if not session:
             return f"Error: No session with ID {session_id}"
 
+        if chars is None:
+            chars = ""
+        elif not isinstance(chars, str):
+            chars = str(chars)
+
         if chars:
             if chars.isprintable() and not chars.endswith("\n"):
                 chars += "\n"
             session.write(chars)
 
-        time.sleep(min(yield_time, 30))
+        try:
+            yield_time = int(yield_time)
+        except (TypeError, ValueError):
+            yield_time = 2
+        time.sleep(min(max(yield_time, 0), 30))
         output = session.read()
         status = "running" if session.running else f"exited ({session.exit_code})"
         header = f"Process {status} with session ID {session_id}"
@@ -267,6 +276,17 @@ def _default_python(code: str, timeout: int) -> tuple[str, str, int]:
         return "", f"Code timed out after {timeout}s", 124
     except Exception as e:
         return "", str(e), 1
+
+
+def _coerce_timeout(value: Any, default: int) -> int:
+    """Parse model-provided timeout values such as ``"10s"``."""
+    if isinstance(value, str):
+        value = value.rstrip("smSM").strip()
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = int(default)
+    return max(1, parsed)
 
 
 # ---------------------------------------------------------------------------
@@ -894,6 +914,194 @@ class SubprocessExecutor(BaseExecutor):
         if output.startswith("Error:"):
             return "", output, 1
         return output, "", 0
+
+
+class ApptainerExecutor(SubprocessExecutor):
+    """Run challenge tools inside an Apptainer image.
+
+    Static challenges are already staged by ``TrajGymTextEnv`` into a
+    per-episode host workspace. This executor binds that workspace to both its
+    host path and ``/root/challenge`` inside the image, so model-generated
+    commands work with either path.
+    """
+
+    def __init__(
+        self,
+        *args: Any,
+        apptainer_image: str | None = None,
+        apptainer_binary: str = "apptainer",
+        apptainer_bind_paths: list[str] | str | None = None,
+        **kwargs: Any,
+    ):
+        super().__init__(*args, **kwargs)
+        self.apptainer_image = (
+            apptainer_image
+            or os.getenv("TRAJGYM_APPTAINER_IMAGE")
+            or os.getenv("REVTOOLS_SIF")
+            or ""
+        )
+        self.apptainer_binary = (
+            apptainer_binary
+            or os.getenv("TRAJGYM_APPTAINER_BINARY")
+            or "apptainer"
+        )
+        if isinstance(apptainer_bind_paths, str):
+            self.apptainer_bind_paths = [
+                p for p in apptainer_bind_paths.split(":") if p
+            ]
+        elif isinstance(apptainer_bind_paths, list):
+            self.apptainer_bind_paths = [
+                str(p) for p in apptainer_bind_paths if str(p).strip()
+            ]
+        else:
+            env_binds = os.getenv("TRAJGYM_APPTAINER_BINDS", "")
+            self.apptainer_bind_paths = [p for p in env_binds.split(":") if p]
+
+    def _apptainer_cmd_prefix(self, workdir: str | None = None) -> list[str]:
+        if not self.apptainer_image:
+            raise RuntimeError(
+                "ApptainerExecutor requires apptainer_image or TRAJGYM_APPTAINER_IMAGE"
+            )
+        if not os.path.exists(self.apptainer_image):
+            raise RuntimeError(f"Apptainer image not found: {self.apptainer_image}")
+
+        cmd = [self.apptainer_binary, "exec", "--cleanenv"]
+        binds: list[tuple[str, str]] = []
+
+        challenge_dir = workdir or self._resolve_default_workdir()
+        if challenge_dir:
+            challenge_abs = os.path.abspath(challenge_dir)
+            binds.append((challenge_abs, challenge_abs))
+            binds.append((challenge_abs, "/root/challenge"))
+
+        for raw in self.apptainer_bind_paths:
+            text = str(raw).strip()
+            if not text:
+                continue
+            if ":" in text:
+                src, dst = text.split(":", 1)
+            else:
+                src = dst = text
+            if src:
+                binds.append((src, dst or src))
+
+        seen: set[tuple[str, str]] = set()
+        for src, dst in binds:
+            key = (src, dst)
+            if key in seen:
+                continue
+            seen.add(key)
+            cmd.extend(["--bind", f"{src}:{dst}"])
+
+        cmd.extend(
+            [
+                "--env",
+                "UNZIPOPT=-o",
+                "--env",
+                "DEBIAN_FRONTEND=noninteractive",
+                self.apptainer_image,
+            ]
+        )
+        return cmd
+
+    def _run_apptainer_shell(
+        self, command: str, timeout: int, workdir: str | None = None
+    ) -> tuple[str, str, int]:
+        try:
+            resolved_workdir = workdir or self._resolve_default_workdir()
+            script = command
+            if resolved_workdir:
+                script = f"cd {shlex.quote(resolved_workdir)} && {script}"
+            result = subprocess.run(
+                self._apptainer_cmd_prefix(resolved_workdir)
+                + ["bash", "-lc", script],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=_noninteractive_env(),
+            )
+            return result.stdout, result.stderr, result.returncode
+        except subprocess.TimeoutExpired:
+            return "", f"Command timed out after {timeout}s", 124
+        except Exception as e:
+            return "", str(e), 1
+
+    def _handle_shell(self, args: dict[str, Any], timeout: int) -> tuple[str, str, int]:
+        cmd = args.get("command", "echo 'no command'")
+        t = _coerce_timeout(args.get("timeout", timeout), timeout)
+        workdir = self._resolve_workdir(args.get("workdir"))
+        return self._run_apptainer_shell(cmd, t, workdir=workdir)
+
+    def _handle_python(
+        self, args: dict[str, Any], timeout: int
+    ) -> tuple[str, str, int]:
+        import base64
+
+        code = args.get("code", "print('no code')")
+        t = _coerce_timeout(args.get("timeout", timeout), timeout)
+        encoded = base64.b64encode(str(code).encode("utf-8")).decode("ascii")
+        script = (
+            "TMPF=$(mktemp /tmp/pycode_XXXXXX.py) && "
+            f"printf '%s' {shlex.quote(encoded)} | base64 -d > \"$TMPF\" && "
+            'python3 "$TMPF"; EXIT_CODE=$?; rm -f "$TMPF"; exit $EXIT_CODE'
+        )
+        return self._run_apptainer_shell(
+            script, t, workdir=self._resolve_default_workdir()
+        )
+
+    def _handle_exec_command(
+        self, args: dict[str, Any], timeout: int
+    ) -> tuple[str, str, int]:
+        cmd = args.get("cmd", args.get("command", "bash"))
+        workdir = self._resolve_workdir(args.get("workdir"))
+        yield_time = args.get("yield_time", 5)
+        resolved_workdir = workdir or self._resolve_default_workdir()
+        script = str(cmd)
+        if resolved_workdir:
+            script = f"cd {shlex.quote(resolved_workdir)} && {script}"
+        wrapped = shlex.join(
+            self._apptainer_cmd_prefix(resolved_workdir) + ["bash", "-lc", script]
+        )
+        sid, output = self._sessions.start(wrapped, None, yield_time=yield_time)
+        return output, "", 0
+
+    def _handle_read_file(
+        self, args: dict[str, Any], timeout: int
+    ) -> tuple[str, str, int]:
+        file_path = args.get(
+            "file_path", args.get("path", args.get("file", args.get("filename", "")))
+        )
+        line_numbers = args.get("line_numbers", True)
+        if not file_path:
+            return "", "No file_path provided", 1
+        quoted = shlex.quote(file_path)
+        cmd = f"cat -n {quoted}" if line_numbers else f"cat {quoted}"
+        return self._run_apptainer_shell(
+            cmd, timeout, workdir=self._resolve_default_workdir()
+        )
+
+    def _handle_grep(self, args: dict[str, Any], timeout: int) -> tuple[str, str, int]:
+        pattern = args.get("pattern", "")
+        path = args.get("path", self._resolve_default_workdir() or ".")
+        include = args.get("include", "")
+        if not pattern:
+            return "", "No pattern provided", 1
+        cmd = f"grep -rn {shlex.quote(pattern)} {shlex.quote(path)}"
+        if include:
+            cmd += f" --include={shlex.quote(include)}"
+        return self._run_apptainer_shell(
+            cmd, timeout, workdir=self._resolve_default_workdir()
+        )
+
+    def _handle_file_search(
+        self, args: dict[str, Any], timeout: int
+    ) -> tuple[str, str, int]:
+        pattern = args.get("pattern", "*")
+        path = args.get("path", self._resolve_default_workdir() or ".")
+        cmd = f"find {shlex.quote(path)} -name {shlex.quote(pattern)} 2>/dev/null"
+        return self._run_apptainer_shell(
+            cmd, timeout, workdir=self._resolve_default_workdir()
+        )
 
 
 class RemoteBatchExecutor(BaseExecutor):

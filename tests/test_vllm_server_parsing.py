@@ -1,7 +1,7 @@
 """Tests for vLLM server tool call parsing.
 
 Validates that the /v1/chat/completions endpoint correctly parses tool calls
-across all supported formats (Hermes JSON, Qwen3.5 Coder XML, GLM-4 XML)
+across all supported formats (Hermes JSON, Devstral/Mistral, Qwen3.5 Coder XML, GLM-4 XML)
 and strips <think> blocks from content.
 """
 
@@ -101,7 +101,45 @@ class TestHermesJsonParsing:
 
 
 # ---------------------------------------------------------------------------
-# Test 3: Qwen3.5 XML now works
+# Test 3: Devstral / Mistral native format works
+# ---------------------------------------------------------------------------
+
+
+class TestDevstralToolCalls:
+    """Devstral/Mistral native [TOOL_CALLS] arrays must be parsed correctly."""
+
+    def test_devstral_tool_calls_parsed_auto(self):
+        text = (
+            '[TOOL_CALLS] [{"name": "shell_command", '
+            '"arguments": {"command": "ls /challenge"}, "id": "call_1"}]'
+        )
+        content = _strip_think(text)
+        result = _parse_tool_calls_for_chat(text, content, "auto", uuid)
+        assert len(result) == 1
+        tc = result[0]
+        assert tc["type"] == "function"
+        assert tc["function"]["name"] == "shell_command"
+        args = json.loads(tc["function"]["arguments"])
+        assert args["command"] == "ls /challenge"
+
+    def test_devstral_compact_tool_calls_parsed_auto(self):
+        text = (
+            '[TOOL_CALLS]shell_command[ARGS]'
+            '{"command": "ls -la /challenge", "timeout": 30}'
+        )
+        content = _strip_think(text)
+        result = _parse_tool_calls_for_chat(text, content, "auto", uuid)
+        assert len(result) == 1
+        tc = result[0]
+        assert tc["type"] == "function"
+        assert tc["function"]["name"] == "shell_command"
+        args = json.loads(tc["function"]["arguments"])
+        assert args["command"] == "ls -la /challenge"
+        assert args["timeout"] == 30
+
+
+# ---------------------------------------------------------------------------
+# Test 4: Qwen3.5 XML now works
 # ---------------------------------------------------------------------------
 
 
@@ -153,7 +191,7 @@ class TestQwen35CoderXml:
 
 
 # ---------------------------------------------------------------------------
-# Test 4: GLM-4 XML works
+# Test 5: GLM-4 XML works
 # ---------------------------------------------------------------------------
 
 
@@ -176,7 +214,7 @@ class TestGlm4Xml:
 
 
 # ---------------------------------------------------------------------------
-# Test 5: Mixed <think> + tool calls
+# Test 6: Mixed <think> + tool calls
 # ---------------------------------------------------------------------------
 
 
@@ -226,9 +264,22 @@ class TestThinkBlockStripping:
         assert len(result) == 1
         assert result[0]["function"]["name"] == "read_file"
 
+    def test_think_with_devstral_tool_calls(self):
+        text = (
+            "<think>Need to inspect the files first</think>\n"
+            '[TOOL_CALLS] [{"name": "read_file", '
+            '"arguments": {"file_path": "/challenge/source.py"}}]'
+        )
+        content = _strip_think(text)
+        assert "<think>" not in content
+        result = _parse_tool_calls_for_chat(text, content, "auto", uuid)
+        assert len(result) == 1
+        args = json.loads(result[0]["function"]["arguments"])
+        assert args["file_path"] == "/challenge/source.py"
+
 
 # ---------------------------------------------------------------------------
-# Test 6: No tool calls (plain text)
+# Test 7: No tool calls (plain text)
 # ---------------------------------------------------------------------------
 
 
@@ -249,7 +300,7 @@ class TestNoToolCalls:
 
 
 # ---------------------------------------------------------------------------
-# Test 7: Multiple tool calls
+# Test 8: Multiple tool calls
 # ---------------------------------------------------------------------------
 
 

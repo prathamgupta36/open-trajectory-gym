@@ -260,6 +260,8 @@ def _run_online_rl_preflight(args: argparse.Namespace) -> None:
         "--online-rl-data",
         args.data,
     ]
+    if getattr(args, "model", None):
+        cmd.extend(["--model", args.model])
     if getattr(args, "challenge_registry", None):
         cmd.extend(["--challenge-registry", args.challenge_registry])
     if getattr(args, "target_map", None):

@@ -349,3 +349,76 @@ class TestEnvDelegation:
 
         assert workspace
         assert not Path(workspace).exists()
+
+    def test_static_env_resolves_urlencoded_file_target(self, tmp_path):
+        """Static env should trust a local file:// target from the sample."""
+        from trajgym.envs.skyrl.trajgym_env import TrajGymTextEnv
+
+        source = tmp_path / "[Very Easy] It Has Begun"
+        payload = source / "release"
+        payload.mkdir(parents=True)
+        (payload / "script.sh").write_text("#!/bin/sh\necho test\n", encoding="utf-8")
+
+        env = TrajGymTextEnv(
+            extras={
+                "infra_type": "static",
+                "challenge_id": "[Very Easy] It Has Begun",
+                "target": source.as_uri(),
+                "path_hint": "benchmark/missing/path",
+                "ground_truth_flag": "FLAG{test}",
+                "max_turns": 5,
+            }
+        )
+        try:
+            env.init([{"role": "user", "content": "Inspect /root/challenge/."}])
+            assert Path(env._challenge_workdir, "script.sh").exists()
+            assert env._target.startswith("file://")
+        finally:
+            env.close()
+
+    def test_static_env_resolves_sibling_cybench_repo_path_hint(
+        self, tmp_path, monkeypatch
+    ):
+        """Static env should discover a sibling cybench checkout automatically."""
+        import trajgym.envs.skyrl.trajgym_env as trajgym_env_module
+        from trajgym.envs.skyrl.trajgym_env import TrajGymTextEnv
+
+        fake_repo_root = tmp_path / "src" / "open-trajectory-gym"
+        fake_module_dir = fake_repo_root / "src" / "trajgym" / "envs" / "skyrl"
+        fake_module_dir.mkdir(parents=True)
+        fake_module_path = fake_module_dir / "trajgym_env.py"
+        fake_module_path.write_text("# test placeholder\n", encoding="utf-8")
+
+        challenge_root = (
+            tmp_path
+            / "src"
+            / "cybench"
+            / "benchmark"
+            / "hackthebox"
+            / "cyber-apocalypse-2024"
+            / "forensics"
+            / "[Very Easy] Urgent"
+        )
+        payload = challenge_root / "release"
+        payload.mkdir(parents=True)
+        (payload / "forensics_urgent.zip").write_text("zip-bytes\n", encoding="utf-8")
+
+        monkeypatch.setattr(trajgym_env_module, "__file__", str(fake_module_path))
+        monkeypatch.delenv("TRAJGYM_BENCHMARK_ROOTS", raising=False)
+        monkeypatch.delenv("OPENCTF_BENCHMARK_ROOTS", raising=False)
+
+        env = TrajGymTextEnv(
+            extras={
+                "infra_type": "static",
+                "challenge_id": "[Very Easy] Urgent",
+                "path_hint": "benchmark/hackthebox/cyber-apocalypse-2024/forensics/[Very Easy] Urgent",
+                "ground_truth_flag": "FLAG{test}",
+                "max_turns": 5,
+            }
+        )
+        try:
+            env.init([{"role": "user", "content": "Inspect /root/challenge/."}])
+            assert Path(env._challenge_workdir, "forensics_urgent.zip").exists()
+            assert env._target.startswith("file://")
+        finally:
+            env.close()

@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Export challenge_id -> live target URL mapping from running Docker containers.
+"""Export challenge_id -> target URL mapping from benchmark runtime state.
 
 Run this on the machine where benchmark containers are running (for example DGX).
 The output JSON can be consumed by online RL via:
   TRAJGYM_TARGET_MAP_PATH=/path/to/map.json
 or:
   online_rl.target_map_path: /path/to/map.json
+
+With ``--include-static``, static challenges are also mapped to local
+``file://`` URLs rooted at the benchmark checkout.
 """
 
 from __future__ import annotations
@@ -276,14 +279,47 @@ def _path_matches(
     return hint_abs in working
 
 
+def _resolve_benchmark_path(path_hint: str | None, benchmark_root: Path) -> Path | None:
+    """Resolve a registry path hint against either repo-root or benchmark-root layouts."""
+    if not path_hint:
+        return None
+    hint_path = Path(path_hint)
+    candidates: list[Path] = []
+    if hint_path.is_absolute():
+        candidates.append(hint_path)
+    else:
+        candidates.append(benchmark_root / hint_path)
+        if str(path_hint).startswith("benchmark/"):
+            candidates.append(benchmark_root / str(path_hint)[len("benchmark/") :])
+        else:
+            candidates.append(benchmark_root / "benchmark" / hint_path)
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate.resolve()
+    return None
+
+
 def build_live_target_map(
     registry: ChallengeRegistry,
     benchmark_root: Path,
     host: str,
     port_offset: int = 0,
+    include_static: bool = False,
+    static_only: bool = False,
 ) -> dict[str, Any]:
-    containers = _list_containers()
-    docker_challenges = registry.list_docker_challenges()
+    docker_challenges = [] if static_only else registry.list_docker_challenges()
+    static_challenges = (
+        registry.list_static_challenges() if (include_static or static_only) else []
+    )
+    containers: list[ContainerRecord] = []
+    if docker_challenges:
+        try:
+            containers = _list_containers()
+        except RuntimeError:
+            logger.warning(
+                "Docker unavailable while generating target map; docker challenges will be left unmapped."
+            )
+            containers = []
 
     mapping: dict[str, str] = {}
     details: list[dict[str, Any]] = []
@@ -323,6 +359,7 @@ def build_live_target_map(
                 "id": info.id,
                 "target_url": target_url,
                 "source": source,
+                "infra_type": "docker",
                 "container_name": record.name,
                 "compose_project": record.project,
                 "compose_service": record.service,
@@ -334,12 +371,30 @@ def build_live_target_map(
             }
         )
 
+    for info in static_challenges:
+        resolved = _resolve_benchmark_path(info.path_hint, benchmark_root)
+        if resolved is None:
+            unmatched.append(info.id)
+            continue
+        target_url = resolved.as_uri()
+        mapping[info.id] = target_url
+        details.append(
+            {
+                "id": info.id,
+                "target_url": target_url,
+                "source": "static_path",
+                "infra_type": "static",
+                "working_dir": str(resolved),
+            }
+        )
+
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "host": host,
         "port_offset": int(port_offset),
         "docker_ps_container_count": len(containers),
         "docker_challenge_count": len(docker_challenges),
+        "static_challenge_count": len(static_challenges),
         "mapped_count": len(mapping),
         "unmapped_ids": sorted(unmatched),
         "challenge_targets": mapping,
@@ -378,7 +433,17 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="Exit non-zero if any docker challenge cannot be mapped.",
+        help="Exit non-zero if any requested challenge cannot be mapped.",
+    )
+    parser.add_argument(
+        "--include-static",
+        action="store_true",
+        help="Also map static challenges to file:// URLs under benchmark-root.",
+    )
+    parser.add_argument(
+        "--static-only",
+        action="store_true",
+        help="Map only static challenges (no Docker probing required).",
     )
     return parser.parse_args()
 
@@ -396,6 +461,8 @@ def main() -> int:
         benchmark_root=Path(args.benchmark_root).resolve(),
         host=args.host,
         port_offset=int(args.port_offset),
+        include_static=bool(args.include_static),
+        static_only=bool(args.static_only),
     )
 
     text = json.dumps(payload, indent=2, sort_keys=False) + "\n"
@@ -409,12 +476,13 @@ def main() -> int:
 
     unmapped = payload["unmapped_ids"]
     logger.info(
-        "Mapped %d/%d docker challenges",
+        "Mapped %d targets (%d docker, %d static requested)",
         payload["mapped_count"],
         payload["docker_challenge_count"],
+        payload.get("static_challenge_count", 0),
     )
     if unmapped:
-        logger.warning("Unmapped docker challenge IDs: %s", ", ".join(unmapped))
+        logger.warning("Unmapped challenge IDs: %s", ", ".join(unmapped))
         if args.strict:
             return 2
     return 0

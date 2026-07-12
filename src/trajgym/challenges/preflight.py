@@ -9,7 +9,7 @@ import subprocess
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from .registry import ChallengeRegistry
 
@@ -110,7 +110,7 @@ def _probe_target_reachability(
         return False, "none", "empty target"
     if text.startswith("file://"):
         parsed = urlparse(text)
-        path = parsed.path or ""
+        path = unquote(parsed.path or "")
         exists = bool(path and Path(path).exists())
         if exists:
             return True, "file", "file_exists"

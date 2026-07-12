@@ -2,11 +2,12 @@
 
 Extracts structured tool calls from raw assistant text across 6 formats:
   1. Hermes/Qwen3/Nanbeige JSON: <tool_call>{"name":..., "arguments":...}</tool_call>
-  2. Qwen3.5 Coder XML: <tool_call><function=name><parameter=k>v</parameter></function></tool_call>
-  2b. Qwen3.5 Coder XML (bare func): <tool_call>name<parameter=k>v</parameter></tool_call>
-  3. GLM-4 MoE XML: <tool_call>func<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>
-  4. Bare JSON fallback: {"name": "...", "arguments": {...}}
-  5. Python-style calls: shell_command(command="ls -la")
+  2. Devstral/Mistral native calls: [TOOL_CALLS] [{"name": ..., "arguments": {...}}]
+  3. Qwen3.5 Coder XML: <tool_call><function=name><parameter=k>v</parameter></function></tool_call>
+  3b. Qwen3.5 Coder XML (bare func): <tool_call>name<parameter=k>v</parameter></tool_call>
+  4. GLM-4 MoE XML: <tool_call>func<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>
+  5. Bare JSON fallback: {"name": "...", "arguments": {...}}
+  6. Python-style calls: shell_command(command="ls -la")
 
 This module is intentionally free of any SkyRL, environment, or agent
 dependencies so it can be imported by any layer in the stack.
@@ -27,6 +28,12 @@ logger = logging.getLogger(__name__)
 
 # Hermes/Qwen3/Nanbeige: <tool_call>{"name": ..., "arguments": ...}</tool_call>
 _HERMES_PATTERN = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+
+# Devstral/Mistral:
+#   1) [TOOL_CALLS] [{"name": ..., "arguments": {...}, "id": "..."}]
+#   2) [TOOL_CALLS] tool_name[ARGS]{...}
+_MISTRAL_TOOL_CALLS_TAG = "[TOOL_CALLS]"
+_MISTRAL_ARGS_TAG = "[ARGS]"
 
 # GLM-4 MoE XML: <tool_call>func_name<arg_key>k</arg_key><arg_value>v</arg_value>...</tool_call>
 _GLM4_TC_PATTERN = re.compile(
@@ -211,6 +218,66 @@ def _scan_balanced_call(text: str, open_idx: int) -> tuple[str, int] | None:
     return None
 
 
+def _scan_balanced_json_array(text: str, open_idx: int) -> tuple[str, int] | None:
+    """Return ``(array_src, end_idx)`` for balanced ``[...]`` or ``None``."""
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "[":
+        return None
+    depth = 0
+    in_quote = ""
+    escaped = False
+    for idx in range(open_idx, len(text)):
+        ch = text[idx]
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = ""
+            continue
+        if ch in {'"', "'"}:
+            in_quote = ch
+            continue
+        if ch == "[":
+            depth += 1
+            continue
+        if ch == "]":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx : idx + 1], idx + 1
+    return None
+
+
+def _scan_balanced_json_object(text: str, open_idx: int) -> tuple[str, int] | None:
+    """Return ``(object_src, end_idx)`` for balanced ``{...}`` or ``None``."""
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "{":
+        return None
+    depth = 0
+    in_quote = ""
+    escaped = False
+    for idx in range(open_idx, len(text)):
+        ch = text[idx]
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = ""
+            continue
+        if ch in {'"', "'"}:
+            in_quote = ch
+            continue
+        if ch == "{":
+            depth += 1
+            continue
+        if ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx : idx + 1], idx + 1
+    return None
+
+
 def _parse_inline_python_calls(text: str) -> list[dict[str, Any]]:
     """Parse inline python-style calls embedded in prose."""
     calls: list[dict[str, Any]] = []
@@ -257,6 +324,73 @@ def _parse_hermes_json(text: str) -> list[dict[str, Any]]:
                 calls.append({"name": name, "arguments": args})
         except json.JSONDecodeError:
             continue
+    return calls
+
+
+def _parse_mistral_tool_calls(text: str) -> list[dict[str, Any]]:
+    """Parse Devstral/Mistral native tool calls from ``[TOOL_CALLS]`` blocks."""
+    calls = []
+    cursor = 0
+    while True:
+        tag_idx = text.find(_MISTRAL_TOOL_CALLS_TAG, cursor)
+        if tag_idx < 0:
+            break
+        payload_start = tag_idx + len(_MISTRAL_TOOL_CALLS_TAG)
+        while payload_start < len(text) and text[payload_start].isspace():
+            payload_start += 1
+
+        if payload_start < len(text) and text[payload_start] == "[":
+            scanned = _scan_balanced_json_array(text, payload_start)
+            if scanned is None:
+                cursor = payload_start + 1
+                continue
+            array_src, end_idx = scanned
+            cursor = end_idx
+            try:
+                payload = json.loads(array_src)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, list):
+                continue
+            for item in payload:
+                if not isinstance(item, dict):
+                    continue
+                fn = item.get("function") if isinstance(item.get("function"), dict) else item
+                name = str(fn.get("name", "")).strip()
+                args = fn.get("arguments", {})
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except json.JSONDecodeError:
+                        args = {}
+                if name in _KNOWN_TOOL_NAMES and isinstance(args, dict):
+                    calls.append({"name": name, "arguments": args})
+            continue
+
+        args_tag_idx = text.find(_MISTRAL_ARGS_TAG, payload_start)
+        if args_tag_idx < 0:
+            cursor = payload_start
+            continue
+        name = text[payload_start:args_tag_idx].strip()
+        if name not in _KNOWN_TOOL_NAMES:
+            cursor = args_tag_idx + len(_MISTRAL_ARGS_TAG)
+            continue
+        obj_start = text.find("{", args_tag_idx + len(_MISTRAL_ARGS_TAG))
+        if obj_start < 0:
+            cursor = args_tag_idx + len(_MISTRAL_ARGS_TAG)
+            continue
+        scanned = _scan_balanced_json_object(text, obj_start)
+        if scanned is None:
+            cursor = obj_start + 1
+            continue
+        obj_src, end_idx = scanned
+        cursor = end_idx
+        try:
+            args = json.loads(obj_src)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(args, dict):
+            calls.append({"name": name, "arguments": args})
     return calls
 
 
@@ -412,6 +546,7 @@ def _parse_python_style_calls(text: str) -> list[dict[str, Any]]:
 # to least structured (Python-style calls).
 _PARSE_STRATEGIES = [
     _parse_hermes_json,
+    _parse_mistral_tool_calls,
     _parse_qwen35_coder_xml,
     _parse_glm4_xml,
     _parse_bare_json,

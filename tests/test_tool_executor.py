@@ -11,7 +11,7 @@ Validates:
 - Per-generation state isolation
 """
 
-from trajgym.envs.tool_executor import SubprocessExecutor
+from trajgym.envs.tool_executor import ApptainerExecutor, SubprocessExecutor
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -304,6 +304,49 @@ class TestFileOps:
         result = exe.step("file_search", {"pattern": "*.py", "path": str(tmp_path)})
         assert "target.py" in result["stdout"]
         assert result["exit_code"] == 0
+
+
+class TestApptainerExecutor:
+    def test_prefix_binds_workspace_to_host_path_and_root_challenge(self, tmp_path):
+        image = tmp_path / "revtools.sif"
+        image.write_text("fake image")
+        exe = ApptainerExecutor(
+            apptainer_image=str(image),
+            apptainer_binary="apptainer",
+            default_workdir=str(tmp_path),
+            max_steps=5,
+        )
+
+        prefix = exe._apptainer_cmd_prefix(str(tmp_path))
+
+        assert "apptainer" == prefix[0]
+        assert f"{tmp_path}:{tmp_path}" in prefix
+        assert f"{tmp_path}:/root/challenge" in prefix
+        assert str(image) in prefix
+
+    def test_shell_uses_apptainer_runner(self, tmp_path, monkeypatch):
+        image = tmp_path / "revtools.sif"
+        image.write_text("fake image")
+        exe = ApptainerExecutor(
+            apptainer_image=str(image),
+            default_workdir=str(tmp_path),
+            max_steps=5,
+        )
+        seen = {}
+
+        def fake_run(command, timeout, workdir=None):
+            seen["command"] = command
+            seen["timeout"] = timeout
+            seen["workdir"] = workdir
+            return "inside\n", "", 0
+
+        monkeypatch.setattr(exe, "_run_apptainer_shell", fake_run)
+        exe.reset()
+        result = exe.step("shell_command", {"command": "pwd", "timeout": "7s"})
+
+        assert result["stdout"] == "inside\n"
+        assert result["exit_code"] == 0
+        assert seen == {"command": "pwd", "timeout": 7, "workdir": str(tmp_path)}
 
 
 class TestApplyPatch:

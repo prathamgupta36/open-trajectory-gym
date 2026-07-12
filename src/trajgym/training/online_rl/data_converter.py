@@ -499,6 +499,7 @@ def _convert_online_rl_data(
 
             registry_target = None
             registry_category = None
+            registry_difficulty = None
             registry_infra_type = None
             registry_path_hint = None
             registry_flag = None
@@ -508,6 +509,7 @@ def _convert_online_rl_data(
                     info = registry.get(resolved_challenge_id)
                     registry_target = registry.get_target_url(resolved_challenge_id)
                     registry_category = info.category or None
+                    registry_difficulty = info.difficulty or None
                     registry_infra_type = info.infra_type or None
                     registry_path_hint = info.path_hint or None
                     registry_flag = info.ground_truth_flag or None
@@ -546,6 +548,10 @@ def _convert_online_rl_data(
             # Category from registry (e.g. "crypto", "rev", "forensics", "web")
             # falls back to metadata.category if no registry match.
             category = registry_category or metadata.get("category")
+            difficulty = registry_difficulty or metadata.get("difficulty")
+            reward_metadata = sample.get("reward_metadata")
+            if reward_metadata is None:
+                reward_metadata = metadata.get("reward_metadata")
             prompt_first_url_before = _first_user_url(prompt)
             if target:
                 prompt = _rewrite_prompt_targets(
@@ -580,9 +586,12 @@ def _convert_online_rl_data(
                 "task_type": metadata.get("task_type", "challenge"),
                 "target": target,
                 "category": category,
+                "difficulty": difficulty,
                 "infra_type": registry_infra_type or metadata.get("infra_type"),
                 "path_hint": registry_path_hint or metadata.get("path_hint"),
             }
+            if reward_metadata is not None:
+                row["reward_metadata"] = reward_metadata
 
             writer.write(row)
             converted += 1

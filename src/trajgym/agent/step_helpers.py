@@ -271,6 +271,16 @@ def format_hint_text(
             "No tool call detected. Reply with one valid tool call in GLM4 format:\n"
             "<tool_call>tool_name<arg_key>param</arg_key><arg_value>value</arg_value></tool_call>"
         )
+    if fmt == "mistral":
+        if parser_error:
+            return (
+                "Tool call parse failed. Reply with exactly one valid Mistral tool call and no prose:\n"
+                f'[TOOL_CALLS] [{{"name": "shell_command", "arguments": {{"command": "curl -s {target}"}}}}]'
+            )
+        return (
+            "No tool call detected. Reply with one valid Mistral tool call block:\n"
+            '[TOOL_CALLS] [{"name": "tool_name", "arguments": {"param": "value"}}]'
+        )
     if parser_error:
         return (
             "Tool call parse failed. Reply with exactly one valid tool call and no prose:\n"

@@ -33,6 +33,9 @@ echo ""
 
 # --- vLLM compatibility ---
 
+# 1. PEFT compat for transformers builds without HybridCache export
+run_patch "peft_hybridcache_compat" critical python3 "$PATCH_DIR/patch_peft_hybrid_cache_import.py"
+
 # 6. vLLM 0.16+ compat shims (SkyRL expects 0.13-0.15 import paths)
 run_patch "vllm_compat_shims" critical python3 "$PATCH_DIR/patch_vllm_compat_shims.py"
 
